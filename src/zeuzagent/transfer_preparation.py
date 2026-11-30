@@ -7,10 +7,13 @@ from __future__ import annotations
 import base64
 import hashlib
 import uuid
+from pathlib import PurePosixPath
 from urllib.parse import urlsplit
 
 from .dnc_proxy import DNCEndpoint
 from .library import LibraryError, MAX_TRANSFER_BYTES, _looks_binary
+
+LEGACY_STAGING = "Agent Transfers"
 
 
 class ProgramPreparationError(LibraryError):
@@ -57,10 +60,34 @@ def prepare_program_send(config, library, machine, path, request, *, resolve_des
     if config.program_server_host:
         return path, name
     target = (resolve_destination or (lambda value: resolve_program_destination(value, request)))(machine)
-    staged_path = f"Agent Transfers/{uuid.uuid4().hex}/{name}"
+    if (getattr(target, "host", None), getattr(target, "port", None)) == (machine["dnc_host"], int(machine["dnc_port"])):
+        # The DNC holds a copy of this computer's library: the program goes to
+        # the same path, the copy the background mirror keeps, so the
+        # touchscreen shows it under its own name. (Agent 0.5.4 and earlier
+        # left one "Agent Transfers/<id>/" folder per send.)
+        staged_path, modified = _library_location(library, path, name)
+    else:
+        # A Pi still serving its own shared library: never replace its program
+        # of the same name with this computer's file.
+        staged_path, modified = f"{LEGACY_STAGING}/{uuid.uuid4().hex}/{name}", None
     digest = hashlib.sha256(raw).hexdigest()
-    staged = request("POST", "/api/workshop/mirror", {
-        "path": staged_path, "data": base64.b64encode(raw).decode("ascii"), "sha256": digest}, target)
+    body = {"path": staged_path, "data": base64.b64encode(raw).decode("ascii"), "sha256": digest}
+    if modified is not None:
+        body["modified"] = modified
+    staged = request("POST", "/api/workshop/mirror", body, target)
     if not isinstance(staged, dict) or staged.get("sha256") != digest:
         raise ValueError("Zeuz no confirmó el archivo completo; no se inició el envío")
     return staged_path, name
+
+
+def _library_location(library, path, name):
+    try:
+        resolved = library.resolve(path, must_exist=True)
+        relative = library.relative(resolved)
+        modified = resolved.stat().st_mtime
+    except (AttributeError, OSError, LibraryError):
+        relative, modified = str(path).strip().replace("\\", "/").lstrip("/"), None
+    parts = PurePosixPath(relative).parts
+    if not parts or any(part in {"", ".", ".."} or part.startswith(".") for part in parts):
+        relative = name
+    return relative, modified

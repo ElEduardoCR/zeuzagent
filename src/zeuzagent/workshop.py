@@ -7,12 +7,14 @@ import json
 import logging
 import os
 import threading
+import time
 from datetime import datetime
 from pathlib import Path
 
 from .dnc_proxy import DNCEndpoint, DNCProxyError, ZeuzDNCProxy
 from .devices import DeviceDirectory, probe_device
 from .machines import MachineRegistry, serial_profile
+from .transfer_preparation import LEGACY_STAGING
 
 LOGGER = logging.getLogger("zeuzagent")
 
@@ -47,6 +49,9 @@ class WorkshopSync:
         self._thread = None
         self._generation = 0
         self._released_servers: set[tuple[str, int]] = set()
+        self._digests: dict[str, tuple[int, int, str]] = {}
+        self._mirror_info: dict[tuple[str, int], tuple[float, bool]] = {}
+        self._mirror_prepared: dict[tuple[str, int], float] = {}
 
     def request(self, method, path, body=None, endpoint=None):
         if self._stop.is_set():
@@ -101,12 +106,14 @@ class WorkshopSync:
             machines = self.registry.list()
             destinations = {(m["dnc_host"], m["dnc_port"]) for m in machines}
             destinations.update((key.rsplit(":", 1)[0], int(key.rsplit(":", 1)[1])) for key in self.ledger.get("machines", {}))
+            reachable = []
             for host, port in sorted(destinations):
                 if self._stop.is_set():
                     return
                 endpoint = DNCEndpoint(host, port)
                 try:
                     self.sync_machines(endpoint)
+                    reachable.append(endpoint)
                 except Exception as exc:
                     failures.append(f"{host}: {exc}")
             if self.config.program_server_host and not self._stop.is_set():
@@ -126,12 +133,22 @@ class WorkshopSync:
                     failures.append(f"Programas: {exc}")
             elif not self._stop.is_set():
                 self.release_pi_servers(destinations)
+                # The computer is the library: every DNC keeps its own copy so
+                # its touchscreen works without the computer. Offline DNCs
+                # already failed above and catch up on a later cycle.
+                for endpoint in reachable:
+                    if self._stop.is_set():
+                        return
+                    try:
+                        self.mirror_library(endpoint)
+                    except Exception as exc:
+                        failures.append(f"{endpoint.host}: programas pendientes · {exc}")
             if self._stop.is_set():
                 return
             self.persist()
             if self.conflicts:
                 failures.insert(0, f"{len(self.conflicts)} perfiles con cambios simultáneos: revisa las máquinas")
-            self.status = "Pendiente · " + " · ".join(failures) if failures else "Sincronizado · última confirmación " + datetime.now().strftime("%H:%M:%S") if self.config.program_server_host else "Perfiles sincronizados · servidor de programas sin seleccionar"
+            self.status = "Pendiente · " + " · ".join(failures) if failures else "Sincronizado · última confirmación " + datetime.now().strftime("%H:%M:%S") if self.config.program_server_host else "Programas copiados a los equipos · última confirmación " + datetime.now().strftime("%H:%M:%S")
             if self._generation != generation:
                 self.status = "Pendiente · hay cambios nuevos por confirmar"
                 self.wake()
@@ -266,34 +283,137 @@ class WorkshopSync:
             groups.setdefault(key, []).append({**serial_profile(machine), "catalog_id": machine["id"]})
         routes = [{"host": host, "port": port, "local": (host, port) == (endpoint.host, endpoint.port), "machines": values} for (host, port), values in groups.items()]
         self.request("POST", "/api/workshop/configure", {"program_server": "", "mobile_token": self.config.api_token, "machine_routes": routes}, endpoint)
-        manifest = self.request("GET", "/api/workshop/manifest", endpoint=endpoint)
         root = Path(self.config.programs_dir).resolve()
-        if not root.is_dir():
-            raise ValueError("La carpeta de programas no está disponible")
         key = f"{endpoint.host}:{endpoint.port}|{root}"
         hashes = self.ledger.setdefault("programs", {}).setdefault(key, {})
+        manifest = self.request("GET", "/api/workshop/manifest", endpoint=endpoint)
         count = 0
+        for name, path, digest, raw in self.library_files(root):
+            if hashes.get(name) == digest and name in manifest:
+                continue
+            self.request("POST", "/api/workshop/mirror", self.mirror_body(name, path, digest, raw), endpoint)
+            hashes[name] = digest
+            count += 1
+        if count:
+            LOGGER.info("%s programas actualizados en %s", count, endpoint.host)
+
+    def library_files(self, root):
+        """Yield (name, path, sha256, lazy bytes) for every program to copy.
+
+        Hashes are cached by size and modification time so a cycle every 10 s
+        only reads files that changed. Fusion's "*.failed" post errors and the
+        old "Agent Transfers" copies are not programs.
+        """
+        if not root.is_dir():
+            raise ValueError("La carpeta de programas no está disponible")
         for path in sorted(root.rglob("*")):
             if self._stop.is_set():
                 return
             relative = path.relative_to(root)
             if any(part.startswith(".") or part in {"Thumbs.db", "desktop.ini"} for part in relative.parts):
                 continue
+            if relative.parts[0] == LEGACY_STAGING or path.name.endswith(".failed"):
+                continue
             if not path.is_file() or path.is_symlink() or not path.resolve().is_relative_to(root):
                 continue
-            if path.stat().st_size > 128 * 1024 * 1024:
-                raise ValueError(f"{relative}: excede 128 MB")
             before = path.stat()
+            if before.st_size > 128 * 1024 * 1024:
+                raise ValueError(f"{relative}: excede 128 MB")
+            cached = self._digests.get(str(path))
+            if cached and cached[:2] == (before.st_mtime_ns, before.st_size):
+                yield relative.as_posix(), path, cached[2], None
+                continue
             raw = path.read_bytes()
             after = path.stat()
             if (before.st_mtime_ns, before.st_size) != (after.st_mtime_ns, after.st_size):
                 raise ValueError(f"{relative}: escritura en curso; se reintentará")
             digest = hashlib.sha256(raw).hexdigest()
-            name = relative.as_posix()
-            if hashes.get(name) == digest and name in manifest:
+            self._digests[str(path)] = (before.st_mtime_ns, before.st_size, digest)
+            yield relative.as_posix(), path, digest, raw
+
+    def mirror_body(self, name, path, digest, raw):
+        stat = path.stat()
+        if raw is None:
+            raw = path.read_bytes()
+            if hashlib.sha256(raw).hexdigest() != digest:
+                self._digests.pop(str(path), None)
+                raise ValueError(f"{name}: cambió durante la copia; se reintentará")
+        return {"path": name, "data": base64.b64encode(raw).decode(), "sha256": digest, "modified": stat.st_mtime}
+
+    def dated_mirror(self, endpoint):
+        """True when the DNC keeps the computer's dates (firmware 0.7.8+)."""
+        key = (endpoint.host, endpoint.port)
+        checked = self._mirror_info.get(key)
+        if checked and time.monotonic() - checked[0] < 60:
+            return checked[1]
+        info = self.request("GET", "/api/info", endpoint=endpoint)
+        dated = bool(isinstance(info, dict) and (info.get("capabilities") or {}).get("program_mirror"))
+        self._mirror_info[key] = (time.monotonic(), dated)
+        return dated
+
+    def prepare_mirror_target(self, endpoint):
+        """Make the touchscreen read its own copy, in the workshop's time zone."""
+        key = (endpoint.host, endpoint.port)
+        if time.monotonic() - self._mirror_prepared.get(key, -60.0) < 60:
+            return
+        info = self.request("GET", "/api/workshop/info", endpoint=endpoint)
+        if not isinstance(info, dict):
+            return
+        changes = {}
+        if "program_server" not in info:
+            changes["program_server"] = ""
+        zone = local_timezone()
+        if zone and info.get("timezone") != zone and self.dated_mirror(endpoint):
+            changes["timezone"] = zone
+        if changes:
+            try:
+                self.request("POST", "/api/workshop/configure", changes, endpoint)
+            except DNCProxyError:
+                if "timezone" not in changes:
+                    raise
+                # A DNC without that zone still gets its copy, in its own time.
+                changes.pop("timezone")
+                if changes:
+                    self.request("POST", "/api/workshop/configure", changes, endpoint)
+        self._mirror_prepared[key] = time.monotonic()
+
+    def mirror_library(self, endpoint):
+        """Copy new or changed programs to one DNC, keeping their dates.
+
+        Like the Pi-as-server mirror: additions and updates only. A program
+        edited on the touchscreen stays until the same program changes on the
+        computer; replaced bytes are archived by the DNC in .zeuz-history.
+        """
+        root = Path(self.config.programs_dir).resolve()
+        self.prepare_mirror_target(endpoint)
+        dated = self.dated_mirror(endpoint)
+        # Firmware that learns to keep dates gets one full pass to fix them.
+        key = f"{endpoint.host}:{endpoint.port}|{root}|{'dated' if dated else 'plain'}"
+        copied = self.ledger.setdefault("dnc_programs", {}).setdefault(key, {})
+        manifest = self.request("GET", "/api/workshop/manifest", endpoint=endpoint)
+        if not isinstance(manifest, dict):
+            raise ValueError("Respuesta de programas inválida")
+        count = 0
+        for name, path, digest, raw in self.library_files(root):
+            modified = path.stat().st_mtime if dated else None
+            if copied.get(name) == [digest, modified] and name in manifest:
                 continue
-            self.request("POST", "/api/workshop/mirror", {"path": name, "data": base64.b64encode(raw).decode(), "sha256": digest}, endpoint)
-            hashes[name] = digest
+            body = self.mirror_body(name, path, digest, raw)
+            result = self.request("POST", "/api/workshop/mirror", body, endpoint)
+            if not isinstance(result, dict) or result.get("sha256") != digest:
+                raise ValueError(f"{name}: el equipo no confirmó la copia")
+            copied[name] = [digest, body["modified"] if dated else None]
             count += 1
         if count:
-            LOGGER.info("%s programas actualizados en %s", count, endpoint.host)
+            LOGGER.info("%s programas copiados a %s", count, endpoint.host)
+        return count
+
+
+def local_timezone():
+    """IANA name of this computer's zone (macOS/Linux), or None."""
+    try:
+        target = os.path.realpath("/etc/localtime")
+    except OSError:
+        return None
+    marker = "zoneinfo/"
+    return target.split(marker, 1)[1] if marker in target else None

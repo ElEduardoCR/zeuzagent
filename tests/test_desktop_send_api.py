@@ -139,7 +139,9 @@ class DesktopSendAPITests(unittest.TestCase):
         self.assertEqual(result["filename"], "O1234.nc")
         self.assertEqual(result["machine_id"], "fadal")
         self.assertEqual(result["original_path"], "O1234.nc")
-        self.assertTrue(result["path"].startswith("Agent Transfers/"))
+        # Same path as in the library: the DNC's copy, not a numbered folder.
+        self.assertEqual(result["path"], "O1234.nc")
+        self.assertEqual(self.mirrors[0]["modified"], (Path(self.config.programs_dir) / "O1234.nc").stat().st_mtime)
         self.assertEqual(len(self.sends), 1)
         self.assertEqual(self.fake_programs[result["path"]], original)
         self.assertEqual(self.sends[0]["path"], result["path"])
@@ -197,11 +199,13 @@ class DesktopSendAPITests(unittest.TestCase):
         self.assertEqual(len(self.mirrors), 1)
         self.assertEqual(len(self.sends), 1)
         staged = self.sends[0]["path"]
-        self.assertNotEqual(staged, "O1234.nc")
+        # The Mac is the library: the DNC's stale copy is replaced (the DNC
+        # archives the old bytes) and the send uses that same path.
+        self.assertEqual(staged, "O1234.nc")
         self.assertEqual(self.fake_programs[staged], original)
         self.assertEqual(self.mirrors[0]["sha256"], hashlib.sha256(original).hexdigest())
         self.assertEqual(self.sends[0]["machine"], self.profiles[0])
-        self.assertEqual(self.fake_programs["O1234.nc"], b"OLD PI PROGRAM\n")
+        self.assertEqual([path for path in self.fake_programs if path.startswith("Agent Transfers")], [])
 
     def test_mobile_missing_mac_file_never_falls_back_to_old_pi_copy(self):
         self.fake_programs["O1234.nc"] = b"OLD PI PROGRAM\n"
