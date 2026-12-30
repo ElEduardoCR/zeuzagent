@@ -1,6 +1,7 @@
 # -*- mode: python ; coding: utf-8 -*-
 import sys
 import ssl
+import runpy
 from pathlib import Path
 
 project = Path(SPECPATH).parent
@@ -62,7 +63,7 @@ if sys.platform == "darwin":
         name="Zeuz Agent.app",
         icon=str(project / "src" / "zeuzagent" / "assets" / "AppIcon.icns"),
         bundle_identifier="com.zeuz.agent",
-        version="0.5.0",
+        version=runpy.run_path(str(project / "src" / "zeuzagent" / "__init__.py"))["__version__"],
     )
 else:
     exe = EXE(

@@ -1,23 +1,12 @@
-# Compila Zeuz Agent en Windows y macOS (nativo, sin compilacion cruzada) y
-# publica ambos binarios en un GitHub Release.
-#
-# Se dispara al empujar una etiqueta "vX.Y.Z" (crea el release con los
-# instaladores) o a mano con "Run workflow" (solo compila y deja los
-# artefactos descargables de la corrida, sin publicar release).
-#
-# Los nombres de los archivos (ZeuzAgent.exe y ZeuzAgent-macOS.zip) deben
-# coincidir con los enlaces de la pagina de descargas, que apunta a
-#   https://github.com/ElEduardoCR/zeuzagent/releases/latest/download/<archivo>
 name: release
-
 on:
   push:
-    tags:
-      - "v*"
+    tags: ['v*']
+    branches: ['release/agent-v0.5.5']
   workflow_dispatch:
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
   build:
@@ -27,93 +16,76 @@ jobs:
         include:
           - os: windows-latest
             artifact: windows
+            file: ZeuzAgent.exe
           - os: macos-latest
             artifact: macos
+            file: ZeuzAgent-macOS.zip
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 25
+    env:
+      QT_QPA_PLATFORM: offscreen
+      QT_QUICK_CONTROLS_STYLE: Basic
+      QT_QUICK_BACKEND: software
     steps:
       - uses: actions/checkout@v4
-
+        with:
+          persist-credentials: false
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
-
-      - name: Instalar dependencias de empaquetado
-        run: |
-          python -m pip install --upgrade pip
-          pip install -e ".[package]"
-
-      - name: Pruebas
+      - name: Instalar dependencias
+        run: python -m pip install -e ".[package]"
+      - name: Pruebas de Agent
         run: python -m unittest discover -s tests
-
       - name: Compilar con PyInstaller
-        run: pyinstaller --noconfirm --clean packaging/zeuzagent.spec
-
-      # Windows: el .exe queda directo en dist\.
-      - name: Empaquetar Windows
-        if: runner.os == 'Windows'
-        run: |
-          if (-not (Test-Path "dist/ZeuzAgent.exe")) { throw "No se genero dist/ZeuzAgent.exe" }
-
-      # macOS: se comprime el bundle .app con ditto para conservar permisos
-      # y firma ad-hoc del bundle.
-      - name: Empaquetar macOS
+        run: python -m PyInstaller --noconfirm --clean packaging/zeuzagent.spec
+      - name: Abrir la aplicación y leer un programa CNC local
+        run: python scripts/verify_package.py
+      - name: Empaquetar Mac con Apple Silicon
         if: runner.os == 'macOS'
         run: |
-          if [ ! -d "dist/Zeuz Agent.app" ]; then echo "No se genero el .app"; exit 1; fi
+          test "$(uname -m)" = arm64
           ditto -c -k --keepParent "dist/Zeuz Agent.app" "dist/ZeuzAgent-macOS.zip"
-
-      - name: Subir artefacto Windows
-        if: runner.os == 'Windows'
-        uses: actions/upload-artifact@v4
+          unzip -tq dist/ZeuzAgent-macOS.zip
+      - uses: actions/upload-artifact@v4
         with:
           name: ${{ matrix.artifact }}
-          path: dist/ZeuzAgent.exe
+          path: dist/${{ matrix.file }}
           if-no-files-found: error
-
-      - name: Subir artefacto macOS
-        if: runner.os == 'macOS'
-        uses: actions/upload-artifact@v4
-        with:
-          name: ${{ matrix.artifact }}
-          path: dist/ZeuzAgent-macOS.zip
-          if-no-files-found: error
-
+          compression-level: 0
   release:
     needs: build
+    if: github.event_name == 'push'
     runs-on: ubuntu-latest
-    # always(): publica el release aunque una plataforma no haya compilado
-    # (p. ej. cuando GitHub no asigna runner de macOS y cancela ese job). Asi
-    # un tag siempre produce un release con lo que si esta disponible, en vez
-    # de tumbar todo por una plataforma faltante.
-    if: ${{ always() && startsWith(github.ref, 'refs/tags/v') }}
+    permissions:
+      contents: write
     steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - uses: actions/download-artifact@v4
         with:
-          path: artifacts
-
-      - name: Reunir binarios disponibles
-        run: |
-          mkdir -p out
-          found=0
-          for f in artifacts/windows/ZeuzAgent.exe artifacts/macos/ZeuzAgent-macOS.zip; do
-            if [ -f "$f" ]; then cp "$f" out/; found=$((found+1)); fi
-          done
-          echo "Binarios encontrados: $found"
-          ls -la out
-          if [ "$found" -eq 0 ]; then
-            echo "::error::Ningun binario disponible para publicar"; exit 1
-          fi
-
-      - name: Publicar release (crea o agrega binarios)
+          path: out
+          merge-multiple: true
+      - name: Publicar únicamente el par verificado
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          if gh release view "${GITHUB_REF_NAME}" --repo "${GITHUB_REPOSITORY}" >/dev/null 2>&1; then
-            gh release upload "${GITHUB_REF_NAME}" out/* --repo "${GITHUB_REPOSITORY}" --clobber
-          else
-            gh release create "${GITHUB_REF_NAME}" \
-              --repo "${GITHUB_REPOSITORY}" \
-              --title "Zeuz Agent ${GITHUB_REF_NAME}" \
-              --generate-notes \
-              out/*
-          fi
+          set -euo pipefail
+          tag="v$(python -c 'import tomllib; print(tomllib.load(open("pyproject.toml","rb"))["project"]["version"])')"
+          echo "RELEASE_TAG=$tag" >> "$GITHUB_ENV"
+          [[ "$GITHUB_REF" == "refs/tags/$tag" || "$GITHUB_REF" == "refs/heads/release/agent-$tag" ]]
+          cd out
+          test -s ZeuzAgent.exe && test -s ZeuzAgent-macOS.zip
+          sha256sum ZeuzAgent.exe ZeuzAgent-macOS.zip | tee SHA256SUMS.txt
+          wc -c ZeuzAgent.exe ZeuzAgent-macOS.zip
+          gh release create "$tag" --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" \
+            --title "Zeuz Agent $tag" --notes "Windows x64 y macOS Apple Silicon. Incluye la biblioteca de programas de la computadora, envío a la CNC seleccionada y copia de programas nuevos y modificados a los equipos ZEUZ DNC. Se conservan las fechas con firmware 0.7.8 o posterior. Aplicaciones sin firma comercial." \
+            ZeuzAgent.exe ZeuzAgent-macOS.zip SHA256SUMS.txt
+      - name: Comprobar las descargas públicas sin iniciar sesión
+        run: |
+          cd out
+          for file in ZeuzAgent.exe ZeuzAgent-macOS.zip; do
+            curl --fail --location --silent --show-error --retry 5 --retry-all-errors -o "public-$file" "https://github.com/$GITHUB_REPOSITORY/releases/download/$RELEASE_TAG/$file"
+            cmp "$file" "public-$file"
+          done
