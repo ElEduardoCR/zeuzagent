@@ -1,0 +1,2 @@
+df5843b9a9d96d6c6ef3aaac37298d2556fe35b576a9a5c30b9bf6a6877f99a6  ZeuzAgent-0.5.5-Windows-x64.zip
+3354416355b0e3b63212a92e6f1e0cda132f992cca69d29b8bb6e1c5481c3d5b  ZeuzAgent-0.5.5-macOS-arm64.zip
